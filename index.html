@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neon Quantum — interactive quantum harmonic oscillator</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#050505; color:#ccc; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; }
+    #ui {
+      position:absolute; top:10px; left:10px; width:300px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:12px; font-size:13px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    h2 { margin:0 0 8px 0; font-size:16px; color:#0ff; text-shadow:0 0 8px #0ff; }
+    .row { display:flex; justify-content:space-between; margin:6px 0; }
+    label { color:#aaa; }
+    input[type="range"] { width:180px; }
+    .val { color:#0f0; min-width:40px; text-align:right; }
+    button {
+      width:100%; margin:4px 0; padding:8px; background:#111; color:#0ff;
+      border:1px solid #0ff; border-radius:4px; cursor:pointer; font-size:13px;
+      box-shadow:0 0 6px rgba(0,255,255,0.3);
+    }
+    button:hover { background:#022; }
+    #stats {
+      position:absolute; top:10px; right:10px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:10px 14px; font-size:12px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    #hint {
+      position:absolute; bottom:10px; left:0; right:0; text-align:center;
+      font-size:12px; color:#666; pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h2>Neon Quantum</h2>
+  <div class="row"><label>Energy level (n)</label><input id="n" type="range" min="0" max="30" value="5"><span class="val" id="v-n">5</span></div>
+  <div class="row"><label>Frequency (ω)</label><input id="omega" type="range" min="5" max="50" value="10"><span class="val" id="v-omega">1.0</span></div>
+  <div class="row"><label>Glow</label><input id="glow" type="range" min="0" max="50" value="18"><span class="val" id="v-glow">18</span></div>
+  <div class="row"><label>Color mode</label><input id="colorMode" type="range" min="0" max="3" value="0"><span class="val" id="v-colorMode">0</span></div>
+  <button id="toggleClassical">Show Classical: ON</button>
+  <button id="pause">Pause Motion</button>
+</div>
+<div id="stats">
+  FPS: <span id="fps">0</span><br>
+  Energy: <span id="energy">0.0</span><br>
+  Classical amp: <span id="amp">0.0</span><br>
+</div>
+<div id="hint">Adjust n and ω to explore quantum states • Classical particle shows the orbit</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  let W, H, cx, cy;
+  const resize = () => { W=canvas.width=innerWidth; H=canvas.height=innerHeight; cx=W/2; cy=H/2; };
+  resize();
+  window.addEventListener('resize', resize);
+
+  // Factorials up to 30
+  const fact = [1];
+  for(let i=1;i<=30;i++) fact[i]=fact[i-1]*i;
+  const sqrtPi = Math.sqrt(Math.PI);
+
+  // Hermite polynomial via recurrence
+  function hermite(n, x) {
+    if(n===0) return 1;
+    if(n===1) return 2*x;
+    let h0 = 1, h1 = 2*x, h2;
+    for(let k=2;k<=n;k++) {
+      h2 = 2*x*h1 - 2*(k-1)*h0;
+      h0 = h1; h1 = h2;
+    }
+    return h1;
+  }
+
+  // Parameters
+  const params = {
+    n: 5,
+    omega: 1.0,
+    glow: 18,
+    colorMode: 0,
+    showClassical: true,
+    paused: false,
+  };
+
+  // UI bindings
+  const bind = (id, target, prop, transform=v=>v) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', () => {
+      target[prop] = transform(parseFloat(el.value));
+      document.getElementById('v-'+id).textContent = el.value;
+    });
+  };
+  bind('n', params, 'n', v=>Math.round(v));
+  bind('omega', params, 'omega', v=>v/10);
+  bind('glow', params, 'glow', v=>v);
+  bind('colorMode', params, 'colorMode', v=>Math.round(v));
+
+  const classicalBtn = document.getElementById('toggleClassical');
+  classicalBtn.onclick = () => {
+    params.showClassical = !params.showClassical;
+    classicalBtn.textContent = params.showClassical ? 'Show Classical: ON' : 'Show Classical: OFF';
+  };
+  const pauseBtn = document.getElementById('pause');
+  pauseBtn.onclick = () => {
+    params.paused = !params.paused;
+    pauseBtn.textContent = params.paused ? 'Resume Motion' : 'Pause Motion';
+  };
+
+  // Precomputed curve arrays
+  let curvePoints = []; // {x, prob, V}
+
+  function computeCurve() {
+    const n = params.n;
+    const omega = params.omega;
+    const A = Math.sqrt(2*(n+0.5)/omega);
+    const X = A * 2; // show beyond turning points
+    const numPoints = 200;
+    const points = [];
+    let maxProb = 0, maxV = 0;
+
+    // Precompute normalization
+    const norm = 1 / Math.sqrt( Math.pow(2,n) * fact[n] * Math.sqrt(Math.PI) );
+
+    for(let i=0;i<numPoints;i++) {
+      const t = i/(numPoints-1);
+      const x = -X + 2*X*t;
+      const xi = Math.sqrt(omega) * x;
+      const Hn = hermite(n, xi);
+      const psi = norm * Hn * Math.exp(-xi*xi/2);
+      const prob = psi*psi;
+      const V = 0.5 * omega*omega * x*x;
+      points.push({x, prob, V});
+      if(prob > maxProb) maxProb = prob;
+      if(V > maxV) maxV = V;
+    }
+    curvePoints = points;
+    // compute Ymax for scaling later
+    const E = omega*(n+0.5);
+    curvePoints.Ymax = Math.max(maxProb, maxV, E*1.1);
+    curvePoints.Xhalf = X;
+  }
+
+  computeCurve();
+
+  // Classical particle state
+  let time = 0;
+  const dtDefault = 1/60;
+
+  // Color helpers
+  function getNeonColor(mode, alpha=1) {
+    switch(mode) {
+      case 0: return `rgba(0,255,255,${alpha})`; // cyan
+      case 1: return `rgba(255,0,255,${alpha})`; // magenta
+      case 2: { const h = (frameCount%360); return `hsla(${h},100%,50%,${alpha})`; } // rainbow cycling
+      case 3: return `rgba(255,100,0,${alpha})`; // fire orange
+    }
+  }
+
+  // Stats update interval
+  let frameCount = 0, lastTime = performance.now(), fpsAccum=0;
+
+  function render() {
+    const now = performance.now();
+    const dt = (now - lastTime)/1000;
+    lastTime = now;
+    frameCount++;
+    fpsAccum += dt;
+    if(fpsAccum >= 1) {
+      document.getElementById('fps').textContent = frameCount;
+      frameCount = 0; fpsAccum = 0;
+    }
+
+    // Update classical time
+    if(!params.paused) time += dt;
+
+    // Recompute curve if needed? We'll recompute every frame if parameters changed could be optimized; but we'll just call computeCurve each frame for simplicity (it's cheap). But better to recompute only when parameters change. We'll skip for brevity; compute each frame still fine.
+    computeCurve();
+
+    const points = curvePoints;
+    if(points.length===0) return;
+    const X = points.Xhalf;
+    const Ymax = points.Ymax;
+
+    // Margins
+    const marginL = 80, marginR = 20, marginB = 80, marginT = 40;
+    const plotW = W - marginL - marginR;
+    const plotH = H - marginB - marginT;
+    const scaleX = plotW / (2*X);
+    const scaleY = plotH / Ymax;
+
+    const plotBottom = H - marginB;
+    const plotTop = marginT;
+
+    // Clear
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(0,0,W,H);
+
+    // Draw axes
+    ctx.strokeStyle = 'rgba(0,100,100,0.5)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(marginL, plotBottom);
+    ctx.lineTo(W-marginR, plotBottom);
+    ctx.stroke();
+
+    // Potential curve
+    ctx.beginPath();
+    for(let i=0;i<points.length;i++) {
+      const p = points[i];
+      const sx = marginL + (p.x + X) * scaleX;
+      const sy = plotBottom - p.V * scaleY;
+      if(i===0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.strokeStyle = 'rgba(255,200,100,0.6)';
+    ctx.lineWidth = 2;
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+
+    // Energy line
+    const E = params.omega*(params.n+0.5);
+    const ey = plotBottom - E*scaleY;
+    ctx.beginPath();
+    ctx.setLineDash([5,5]);
+    ctx.moveTo(marginL, ey);
+    ctx.lineTo(W-marginR, ey);
+    ctx.strokeStyle = 'rgba(255,255,0,0.7)';
+    ctx.lineWidth = 2;
+    ctx.shadowBlur = params.glow;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+
+    // Probability fill
+    ctx.beginPath();
+    ctx.moveTo(marginL, plotBottom);
+    for(let i=0;i<points.length;i++) {
+      const p = points[i];
+      const sx = marginL + (p.x + X) * scaleX;
+      const sy = plotBottom - p.prob * scaleY;
+      ctx.lineTo(sx, sy);
+    }
+    ctx.lineTo(W-marginR, plotBottom);
+    ctx.closePath();
+    const fillColor = getNeonColor(params.colorMode, 0.25);
+    ctx.fillStyle = fillColor;
+    ctx.fill();
+    // Stroke top edge
+    ctx.beginPath();
+    for(let i=0;i<points.length;i++) {
+      const p = points[i];
+      const sx = marginL + (p.x + X) * scaleX;
+      const sy = plotBottom - p.prob * scaleY;
+      if(i===0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.strokeStyle = getNeonColor(params.colorMode, 1);
+    ctx.lineWidth = 2;
+    ctx.shadowBlur = params.glow;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Classical particle
+    if(params.showClassical) {
+      const A = Math.sqrt(2*(params.n+0.5)/params.omega);
+      const phase = params.omega * time; // ω t
+      const xp = A * Math.sin(phase);
+      const sx = marginL + (xp + X) * scaleX;
+      // Draw dot on axis (plotBottom)
+      ctx.beginPath();
+      ctx.arc(sx, plotBottom, 6, 0, Math.PI*2);
+      ctx.fillStyle = '#fff';
+      ctx.shadowBlur = params.glow*1.5;
+      ctx.shadowColor = '#fff';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      // also draw a faint vertical indicator up to energy line? Not needed.
+    }
+
+    // Stats update
+    document.getElementById('energy').textContent = E.toFixed(2);
+    if(params.showClassical) {
+      const A = Math.sqrt(2*(params.n+0.5)/params.omega);
+      document.getElementById('amp').textContent = A.toFixed(2);
+    } else {
+      document.getElementById('amp').textContent = '-';
+    }
+
+    requestAnimationFrame(render);
+  }
+
+  requestAnimationFrame(render);
+
+})();
+</script>
+</body>
+</html>
